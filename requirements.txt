@@ -8,3 +8,4 @@ matplotlib
 pillow
 tqdm
 scikit-learn
+kaggle
