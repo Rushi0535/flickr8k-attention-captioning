@@ -1,0 +1,10 @@
+torch
+torchvision
+numpy
+pandas
+nltk
+pycocoevalcap
+matplotlib
+pillow
+tqdm
+scikit-learn
