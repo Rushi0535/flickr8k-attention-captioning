@@ -1,0 +1,268 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{textcomp}
+\usepackage{url}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\unk}{\texttt{<unk>}}
+
+\begin{document}
+
+\title{Attention versus No-Attention Image Captioning on Flickr8k: A Controlled Comparison}
+
+\author{\IEEEauthorblockN{Rushi Prajapati}
+\IEEEauthorblockA{CISC 5800 Machine Learning, Fall 2026\\
+Fordham University, New York, NY, USA\\
+prajapatirushih@gmail.com}}
+
+\maketitle
+
+\begin{abstract}
+Image captioning asks a model to describe an image in a fluent sentence. This project compares two classic encoder--decoder captioners on the Flickr8k dataset under a controlled setup: a baseline that compresses an image into a single mean-pooled vector for an LSTM decoder, and an extension that adds Bahdanau-style additive attention over a $7\times7$ grid of ResNet50 features. Both models share the same frozen encoder, data split, vocabulary, optimizer, and training budget. On a held-out test set of 810 images, attention improves every metric: BLEU-4 rises from 0.130 to 0.183 and CIDEr from 0.298 to 0.485. A paired bootstrap over per-image BLEU-4 gives a mean gain of $+0.033$ (95\% CI $[0.019, 0.046]$). The baseline also collapses toward templates, producing only 385 distinct captions for 810 images against 749 for the attention model. Attention heatmaps and an error analysis show where attention helps and where it does not, including repetition loops and out-of-vocabulary tokens. The results come from a single training run per model with greedy decoding, so they should be read as a controlled comparison and not as a state-of-the-art result.
+\end{abstract}
+
+\begin{IEEEkeywords}
+image captioning, visual attention, encoder--decoder, LSTM, Flickr8k, BLEU, CIDEr
+\end{IEEEkeywords}
+
+%--------------------------------------------------------------------
+\section{Introduction}
+Image captioning sits between computer vision and natural language processing. A system must recognize the objects and actions in a scene and then express them as a grammatical sentence. The encoder--decoder recipe of Vinyals et al.~\cite{vinyals2015show} encodes an image with a convolutional network and decodes a caption with a recurrent network. Xu et al.~\cite{xu2015show} later let the decoder look at different image regions while producing each word.
+
+This project asks a narrow question: \emph{how much does attention help, and where?} Rather than building a single model and reporting its score, I train two models that differ only in how image information reaches the decoder, and compare them quantitatively and qualitatively. The contributions are:
+\begin{itemize}
+\item A controlled comparison of a mean-pooled CNN+LSTM baseline and a CNN+LSTM+attention model on Flickr8k, using identical data, vocabulary, optimizer, and epoch budget.
+\item Corpus-level BLEU and CIDEr, plus a paired bootstrap on per-image BLEU-4 to check that the gap is not an artifact of a few images.
+\item Word-by-word attention heatmaps and a heuristic error analysis covering repetition, out-of-vocabulary tokens, and caption diversity.
+\end{itemize}
+All code is available in the project repository at \url{https://github.com/Rushi0535/flickr8k-attention-captioning}.
+
+%--------------------------------------------------------------------
+\section{Related Work}
+\textbf{Encoder--decoder captioning.} Show and Tell~\cite{vinyals2015show} feeds a CNN image embedding to an LSTM as its first input and trains the network to maximize the likelihood of the reference caption. The model I use as a baseline follows this design with a mean-pooled ResNet~\cite{he2016deep} feature.
+
+\textbf{Visual attention.} Show, Attend and Tell~\cite{xu2015show} replaces the single image vector with a context vector recomputed at each step as a weighted sum over spatial CNN features. The weights come from an additive scoring function in the style of Bahdanau et al.~\cite{bahdanau2015neural}, which was introduced for machine translation. Xu et al.\ also showed that the weights can be rendered as heatmaps, which I do in Section~\ref{sec:heatmaps}.
+
+\textbf{Data and metrics.} Flickr8k~\cite{hodosh2013framing} pairs each image with five human-written captions. I evaluate with BLEU~\cite{papineni2002bleu} and CIDEr~\cite{vedantam2015cider}, computed with the COCO caption evaluation code~\cite{chen2015microsoft}.
+
+%--------------------------------------------------------------------
+\section{Dataset and Preprocessing}
+\subsection{Data and splits}
+I use the Kaggle distribution of Flickr8k, which contains 8,091 images and 40,455 captions (exactly five per image). Images are split \emph{by image}, so all five captions of an image stay together, using a fixed random seed of 42: 6,877 training images (85\%), 404 validation images (5\%), and 810 test images (10\%). This random split differs from the standard 6,000/1,000/1,000 Flickr8k split, so absolute scores here are not directly comparable to published numbers.
+
+\subsection{Captions and vocabulary}
+Captions are lowercased, stripped of punctuation, and split on whitespace. The vocabulary is built from \emph{training captions only}, to avoid leakage, and keeps words that occur at least five times. Together with four special tokens (\texttt{<pad>}, \texttt{<start>}, \texttt{<end>}, \unk), this gives 2,746 entries; every other word maps to \unk. Captions are truncated to 25 tokens before the \texttt{<start>} and \texttt{<end>} markers are added; this affected 83 of 40,455 captions. Raw captions average 11.8 words (maximum 38), as shown in Fig.~\ref{fig:len}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\columnwidth]{figures/caption_len.png}
+\caption{Distribution of caption lengths in words over all 40,455 Flickr8k captions.}
+\label{fig:len}
+\end{figure}
+
+\subsection{Image features}
+Both models use a frozen ImageNet-pretrained ResNet50~\cite{he2016deep} with its classification head removed. Each image is resized to $224\times224$, normalized with ImageNet statistics, and passed through the network once. The $2048\times7\times7$ feature map from before global pooling is cached to disk. Because the encoder is frozen, caching is lossless with respect to training and makes each epoch much cheaper. It also means neither model fine-tunes the CNN.
+
+%--------------------------------------------------------------------
+\section{Models}
+Let $\mathbf{A}=\{\mathbf{a}_1,\dots,\mathbf{a}_{49}\}$ with $\mathbf{a}_i\in\mathbb{R}^{2048}$ be the flattened spatial feature grid and $\bar{\mathbf{a}}=\tfrac{1}{49}\sum_i \mathbf{a}_i$ its mean. A caption is a token sequence $y_0,\dots,y_{L-1}$ with $y_0=\texttt{<start>}$.
+
+\subsection{Baseline: mean-pooled CNN + LSTM}
+The baseline projects the mean feature to the embedding size with a linear layer, $\mathbf{x}_0=W_v\bar{\mathbf{a}}$ ($\mathbb{R}^{256}$). A single-layer LSTM with 512 hidden units receives $\mathbf{x}_0$ as its first input, followed by the embedded caption tokens $E\,y_t$. A linear layer maps each hidden state to vocabulary logits. The image is therefore injected once, at the first timestep, and all spatial layout is discarded by the mean pooling.
+
+\subsection{Attention: additive attention over the $7\times7$ grid}
+At each step the attention model scores every spatial location against the previous hidden state $\mathbf{h}_{t-1}$:
+\begin{align}
+e_{ti} &= \mathbf{w}^{\top}\tanh\!\left(W_a\mathbf{a}_i + W_h\mathbf{h}_{t-1}\right),\\
+\alpha_{ti} &= \frac{\exp(e_{ti})}{\sum_{j=1}^{49}\exp(e_{tj})},\qquad
+\mathbf{c}_t = \sum_{i=1}^{49}\alpha_{ti}\,\mathbf{a}_i,
+\end{align}
+with a 256-dimensional attention space. The context vector $\mathbf{c}_t\in\mathbb{R}^{2048}$ is concatenated with the embedding of the current input token and fed to an LSTM cell with 512 hidden units, followed by a linear layer to vocabulary logits. The initial hidden and cell states are $\tanh$ projections of $\bar{\mathbf{a}}$, so the model also receives a global summary of the image. The weights $\alpha_{ti}$ are kept at both training and inference time, since they are what the heatmaps visualize.
+
+\subsection{Training and decoding}
+Both models are trained with teacher forcing and token-level cross-entropy, ignoring \texttt{<pad>} positions, using Adam~\cite{kingma2015adam} with learning rate $3\times10^{-4}$, batch size 64, and 20 epochs. In each epoch one of the five captions of every training image is sampled at random. The checkpoint with the lowest validation loss is kept. Captions are generated with greedy decoding (the arg-max token at each step) up to 25 tokens or until \texttt{<end>}. Models are implemented in PyTorch~\cite{paszke2019pytorch} and were trained on an Apple M4 GPU through the MPS backend.
+
+\subsection{Evaluation protocol}
+Generated captions for all 810 test images are scored against the five reference captions of each image with BLEU-1 to BLEU-4 and CIDEr from the COCO caption evaluation code~\cite{chen2015microsoft}. References are lowercased and punctuation-stripped in the same way as the hypotheses, but are \emph{not} mapped through the vocabulary, so references keep their real words. CIDEr document frequencies are computed over the 810 test images only.
+
+%--------------------------------------------------------------------
+\section{Results}
+\subsection{Training behavior}
+Fig.~\ref{fig:loss} shows training and validation loss. The baseline's validation loss fell at every epoch and ended at 2.640. The attention model's validation loss reached its minimum of 2.744 at epoch 19 and rose slightly to 2.751 at epoch 20 while training loss kept falling (2.403 to 2.340), an early sign of overfitting. The epoch-19 checkpoint was therefore the one evaluated. The baseline has the lower validation loss, yet it scores worse on every captioning metric. The two losses should not be compared directly: the baseline's loss also includes predicting the \texttt{<start>} token from the image input, which is an easy target that likely lowers its average, while the attention model's targets exclude it. Training took about 85\,s for the baseline (about 4\,s per epoch) and about 721\,s for the attention model (about 35\,s per epoch), because the attention decoder steps an LSTM cell one position at a time rather than using a single fused LSTM call.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\columnwidth]{figures/loss_curves.png}
+\caption{Training (dashed) and validation (solid) loss for both models over 20 epochs.}
+\label{fig:loss}
+\end{figure}
+
+\subsection{Quantitative comparison}
+Table~\ref{tab:metrics} reports test-set scores. Attention is better on all five metrics. Relative to the baseline, BLEU-1 improves by 18.5\%, BLEU-4 by 40.8\%, and CIDEr by 62.8\%. The gap widens as the metric becomes stricter about content, which is consistent with attention helping the decoder name the right objects and not just produce fluent text.
+
+\begin{table}[t]
+\caption{Test-set results (810 images, greedy decoding, single run per model).}
+\label{tab:metrics}
+\centering
+\begin{tabular}{lcc}
+\toprule
+Metric & Baseline & Attention \\
+\midrule
+BLEU-1 & 0.4951 & \textbf{0.5867} \\
+BLEU-2 & 0.3265 & \textbf{0.4133} \\
+BLEU-3 & 0.2051 & \textbf{0.2782} \\
+BLEU-4 & 0.1297 & \textbf{0.1827} \\
+CIDEr  & 0.2981 & \textbf{0.4853} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Is the gap robust?} Corpus-level scores come from a single pair of runs, so I checked how consistent the difference is across images. Using per-image BLEU-4, the mean is 0.0643 for the baseline and 0.0969 for attention. A paired bootstrap over images (10,000 resamples) gives a mean difference of $+0.0326$ with a 95\% confidence interval of $[0.0189, 0.0460]$. Attention scores higher on 513 of 810 images (63.3\%), lower on 269 (33.2\%), and ties on 28. This addresses sampling variability across test images; it does \emph{not} capture variability across training seeds, which I did not measure.
+
+\subsection{Qualitative examples}
+Table~\ref{tab:qual} compares captions for five validation images. These five were drawn at random in the training script and reused for both models, not chosen for how they look. The baseline tends to fall back to common templates (``a man in a \ldots\ is standing on a \ldots''), while the attention model more often names the right object category (dog, car, water, riding), even when details are wrong.
+
+\begin{table*}[t]
+\caption{Captions for five validation images. The reference column shows one of the five human captions.}
+\label{tab:qual}
+\centering
+\footnotesize
+\begin{tabular}{L{0.12\textwidth} L{0.22\textwidth} L{0.27\textwidth} L{0.29\textwidth}}
+\toprule
+Image & Sample reference & Baseline & Attention \\
+\midrule
+\texttt{486712504} & a tan dog jumping over a red and blue toy & a dog with a red collar is running in the grass & a dog running through a red toy \\
+\texttt{3737539561} & two boys with water wings climb a tree & two children are playing in a pool & a little boy in a blue shirt is sitting on a rock \\
+\texttt{1260816604} & a red car driving over a bridge & a man in a black jacket and a white hat and a black hat riding a bike & a car is \unk\ a car in a car \\
+\texttt{3560977956} & two people wear life jackets in a rowboat & a man in a blue shirt is standing on a beach & a boy with a red kayak is in a body of water \\
+\texttt{3676460610} & a woman riding a bicycle in a field & a man in a black jacket and a white dog is standing in the snow & a man in a red shirt is riding a mountain \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+%--------------------------------------------------------------------
+\section{Attention Heatmaps}\label{sec:heatmaps}
+For each generated word, the $7\times7$ attention grid is upsampled bilinearly to the image size and overlaid on the image. Figs.~\ref{fig:dog}--\ref{fig:bus} show four examples. Three are validation images from Table~\ref{tab:qual}; Fig.~\ref{fig:bus} is a test image that I selected because its caption contained \unk\ tokens. Because these examples are few and hand-inspected, the observations below are illustrations, not measurements.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/heat_dog.png}
+\caption{Attention for ``a dog running through a red toy'' (validation image \texttt{486712504}). ``dog'' and ``running'' attend to the dog's head and body. ``red'' and ``toy'' attend to the red-and-blue agility equipment, which one reference calls a toy. The error lies in the action (``through'' instead of ``over''), not in grounding.}
+\label{fig:dog}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/heat_boat.png}
+\caption{Attention for ``a boy with a red kayak is in a body of water'' (validation image \texttt{3560977956}). Attention stays on the person at the left and the left end of the boat, and barely, if at all, reaches the man in the life vest at the center. The caption describes one person where the references describe two.}
+\label{fig:boat}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/heat_car.png}
+\caption{Attention for the repetition failure ``a car is \unk\ a car in a car'' (validation image \texttt{1260816604}). Repeated ``car'' tokens attend to the same car body. When ``in a'' is generated, attention moves toward the upper-right background, yet the decoder emits ``car'' again.}
+\label{fig:car}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/heat_bus.png}
+\caption{Attention for ``a person in a red shirt is \unk\ on a \unk'' (test image \texttt{3153067758}). ``person'' attends to the figure at the center; the \unk\ positions attend to the seat on the left and the handrail on the right. One reference is ``a person in a red shirt holding a paper bag above a baggage cart,'' so the subject and clothing agree with it, while the rarer words fall outside the 2,746-word vocabulary.}
+\label{fig:bus}
+\end{figure*}
+
+\textbf{What the heatmaps suggest.} (i) Content words such as ``dog,'' ``car,'' and ``boy'' tend to attend to plausible regions, and the red-and-blue equipment in Fig.~\ref{fig:dog} is localized correctly for ``red toy.'' (ii) Function words (``a,'' ``in,'' ``of'') often produce diffuse attention, which is expected since they have no visual referent. (iii) In Fig.~\ref{fig:car} attention shifts toward a new region while the language model still outputs a high-frequency word, which is consistent with the decoder's language prior overriding the visual evidence; I did not test this explanation with an ablation. (iv) A $7\times7$ grid is coarse: in the trail image (validation image \texttt{3676460610}), the person is only a few pixels tall, so words such as ``red shirt'' cannot be localized to the person.
+
+%--------------------------------------------------------------------
+\section{Error Analysis}
+\subsection{Heuristic failure modes}
+I tagged each generated caption with three simple heuristics: \emph{degenerate repetition} (any word or bigram appearing three or more times), \emph{too short} (fewer than four words), and \emph{contains \unk}. Table~\ref{tab:fail} summarizes the counts. The repetition heuristic is deliberately loose: it flags any repeated word, including ``a,'' so captions like ``a man in a red shirt is riding a bike'' are tagged even though they are fine. The numbers are therefore best read as a relative comparison between models and not as a count of truly broken captions.
+
+\begin{table}[t]
+\caption{Failure-mode counts over 810 test captions.}
+\label{tab:fail}
+\centering
+\begin{tabular}{lcc}
+\toprule
+Category & Baseline & Attention \\
+\midrule
+Degenerate repetition & 511 (63.1\%) & 421 (52.0\%) \\
+Too short ($<4$ words) & 0 (0.0\%) & 0 (0.0\%) \\
+Contains \unk & 74 (9.1\%) & 113 (14.0\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Attention reduces flagged repetition (63.1\% to 52.0\%) but increases \unk\ output (9.1\% to 14.0\%). A plausible reason is that attention commits to more specific content and so more often reaches for rare words, while the baseline defaults to frequent vocabulary; this is a hypothesis, not something I tested. Raising the vocabulary cutoff or using subword units would be natural remedies.
+
+\subsection{Caption diversity}
+Counting distinct generated captions gives a clearer picture of template behavior. Over 810 test images the baseline produced only 385 distinct captions (47.5\%) using 125 distinct words, and its single most common caption (``a man and a woman are sitting on a bench'') appeared 29 times. The attention model produced 749 distinct captions (92.5\%) using 255 distinct words, and its most common caption appeared 7 times. Average generated length is 11.95 words for the baseline and 10.78 for attention, against 10.87 for the human references. This supports the qualitative impression that mean pooling pushes the decoder toward generic captions that ignore image-specific detail.
+
+\subsection{Largest improvements and regressions}
+Table~\ref{tab:cases} lists the per-image BLEU-4 extremes. Improvements are cases where attention names the right object or action (surfer, tennis ball, sled dogs). The regressions are instructive: in several, the baseline's generic caption shares a long prefix with a reference (for example, ``two dogs are playing in a'' against the reference ``two dogs are playing in a pool'') and is rewarded by BLEU-4 even though the scene (field versus pool) is wrong. Per-image BLEU-4 is also a high-variance measure with only five references and short hypotheses: the $+1.000$ case is an exact match to one reference (``a surfer is riding a wave''). BLEU rewards n-gram overlap and not correctness, so some regressions understate the attention model's quality and some improvements overstate it.
+
+\begin{table*}[t]
+\caption{Largest per-image BLEU-4 improvements (top) and regressions (bottom) of attention over baseline.}
+\label{tab:cases}
+\centering
+\footnotesize
+\begin{tabular}{L{0.11\textwidth} L{0.32\textwidth} L{0.38\textwidth} r}
+\toprule
+Image & Baseline & Attention & $\Delta$BLEU-4 \\
+\midrule
+\texttt{3071676551} & a man in a blue shirt is jumping over a wave & a surfer is riding a wave & $+1.000$ \\
+\texttt{3525403875} & two dogs are playing in a field & two dogs playing with a tennis ball in its mouth & $+0.962$ \\
+\texttt{1287073593} & a group of people are walking through a snow covered hill & a group of dogs are pulling a sled through the snow & $+0.817$ \\
+\midrule
+\texttt{2964438493} & two dogs are playing in a field & two dogs playing with a red toy & $-0.809$ \\
+\texttt{3148286846} & two children are playing in a pool & a man and a woman wearing a yellow jacket is paddling down a yellow raft & $-0.701$ \\
+\texttt{3523471597} & a man and a woman are standing in front of a building & a group of people walking down a street & $-0.634$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+%--------------------------------------------------------------------
+\section{Limitations}
+This study has several limits that readers should keep in mind.
+\begin{itemize}
+\item \textbf{Single run.} Each model was trained once. The bootstrap captures variation across test images but not across random initializations or training-data ordering.
+\item \textbf{Not capacity-matched.} The attention decoder has additional parameters (attention projections, a $2048$-dimensional context input, and initial-state projections), so part of the gain may come from capacity and not from attention alone. I did not run a parameter-matched control.
+\item \textbf{No tuning.} Both models use one hyperparameter configuration (learning rate, hidden sizes, 20 epochs) chosen up front. The attention model began overfitting near epoch 19, and the baseline had not converged by epoch 20, so a longer baseline run might narrow the gap.
+\item \textbf{Greedy decoding and frozen encoder.} Beam search and encoder fine-tuning both commonly improve captioning and were not used. Absolute scores are also not comparable to published results because of the random split, the Kaggle copy of the data, and CIDEr statistics computed on only 810 images.
+\item \textbf{Coarse metrics and heuristics.} BLEU and CIDEr reward overlap with a handful of references, and the failure heuristics are crude. The heatmap observations come from a few hand-inspected images.
+\end{itemize}
+
+%--------------------------------------------------------------------
+\section{Conclusion and Future Work}
+In a controlled comparison on Flickr8k, adding additive attention to a CNN+LSTM captioner improved BLEU-1 through BLEU-4 and CIDEr, with the largest relative gain on CIDEr (+62.8\%), and the improvement was consistent across test images in a paired bootstrap. Attention also produced much more varied captions (749 versus 385 distinct captions) and heatmaps that usually fall on the objects being named, while introducing more out-of-vocabulary output and still showing repetition failures.
+
+Natural next steps are: running several seeds and a parameter-matched baseline; adding beam search; replacing the frozen ResNet50 with a vision transformer or CLIP-style encoder; using a larger attention grid for small objects; handling rare words with subword vocabularies; and adding a coverage or doubly stochastic regularizer to reduce repetition.
+
+%--------------------------------------------------------------------
+\section*{AI Use Disclosure}
+In accordance with the course AI Use Policy, I disclose that this project used Claude (Anthropic) as a planning and architecture assistant, Claude Code as a coding assistant that wrote and ran the implementation scripts under my direction, and Claude to help draft the text of this report from the project's logged results. The project topic, scope, and decisions were mine, and I am responsible for the content of this report and repository.
+
+%--------------------------------------------------------------------
+\begin{thebibliography}{00}
+\bibitem{vinyals2015show} O.~Vinyals, A.~Toshev, S.~Bengio, and D.~Erhan, ``Show and tell: A neural image caption generator,'' in \emph{Proc. IEEE Conf. Computer Vision and Pattern Recognition (CVPR)}, 2015, pp. 3156--3164.
+\bibitem{xu2015show} K.~Xu, J.~Ba, R.~Kiros, K.~Cho, A.~Courville, R.~Salakhutdinov, R.~Zemel, and Y.~Bengio, ``Show, attend and tell: Neural image caption generation with visual attention,'' in \emph{Proc. Int. Conf. Machine Learning (ICML)}, 2015, pp. 2048--2057.
+\bibitem{hodosh2013framing} M.~Hodosh, P.~Young, and J.~Hockenmaier, ``Framing image description as a ranking task: Data, models and evaluation metrics,'' \emph{J. Artificial Intelligence Research}, vol.~47, pp. 853--899, 2013.
+\bibitem{bahdanau2015neural} D.~Bahdanau, K.~Cho, and Y.~Bengio, ``Neural machine translation by jointly learning to align and translate,'' in \emph{Proc. Int. Conf. Learning Representations (ICLR)}, 2015.
+\bibitem{he2016deep} K.~He, X.~Zhang, S.~Ren, and J.~Sun, ``Deep residual learning for image recognition,'' in \emph{Proc. IEEE Conf. Computer Vision and Pattern Recognition (CVPR)}, 2016, pp. 770--778.
+\bibitem{papineni2002bleu} K.~Papineni, S.~Roukos, T.~Ward, and W.-J. Zhu, ``BLEU: A method for automatic evaluation of machine translation,'' in \emph{Proc. Annual Meeting of the Association for Computational Linguistics (ACL)}, 2002, pp. 311--318.
+\bibitem{vedantam2015cider} R.~Vedantam, C.~L. Zitnick, and D.~Parikh, ``CIDEr: Consensus-based image description evaluation,'' in \emph{Proc. IEEE Conf. Computer Vision and Pattern Recognition (CVPR)}, 2015, pp. 4566--4575.
+\bibitem{chen2015microsoft} X.~Chen, H.~Fang, T.-Y. Lin, R.~Vedantam, S.~Gupta, P.~Doll\'ar, and C.~L. Zitnick, ``Microsoft COCO captions: Data collection and evaluation server,'' arXiv:1504.00325, 2015.
+\bibitem{kingma2015adam} D.~P. Kingma and J.~Ba, ``Adam: A method for stochastic optimization,'' in \emph{Proc. Int. Conf. Learning Representations (ICLR)}, 2015.
+\bibitem{paszke2019pytorch} A.~Paszke \emph{et al.}, ``PyTorch: An imperative style, high-performance deep learning library,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2019.
+\end{thebibliography}
+
+\end{document}
